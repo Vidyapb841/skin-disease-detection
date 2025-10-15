@@ -1,122 +1,123 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import requests
+import os
 import numpy as np
-from PIL import Image
-import io
-import tensorflow as tf
 from tensorflow.keras.models import load_model
-from text_pre import txt_preprocessing
-import pickle as pkl
-
-# encoder
-with open("model/label_encoder.pkl", "rb") as f:
-    le = pkl.load(f)
-    
-
+import pickle
+from tensorflow.keras.preprocessing import image
+from tensorflow.keras.applications.resnet50 import preprocess_input
+from custom_lstm import LSTM  # Adjust for your NLP model
 
 app = Flask(__name__)
-CORS(app)
+CORS(app)  # Allow React frontend requests
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-cnn = load_model("./model/resnet50_classifier.h5")
-nlp = load_model("./model/aih_nlp.h5")
+# -------------------------------
+# Load models
+# -------------------------------
+try:
+    image_model = load_model('model/resnet50_classifier.h5')
+    print("✅ Image model loaded")
+except Exception as e:
+    print(f"❌ Error loading image model: {e}")
 
-@app.route("/chat", methods=["POST"])
-def chat():
-    try:
-        data = request.get_json(force=True)
-        user_message = data.get("message", "").strip()
+try:
+    nlp_model = load_model('model/aih_nlp.h5', custom_objects={'LSTM': LSTM})
+    print("✅ NLP model loaded")
+except Exception as e:
+    print(f"❌ Error loading NLP model: {e}")
 
-        if not user_message:
-            return jsonify({"reply": "Please type something first."})
+try:
+    with open('model/label_encoder.pkl', 'rb') as f:
+        le = pickle.load(f)
+    print("✅ Label encoder loaded")
+except Exception as e:
+    print(f"❌ Error loading label encoder: {e}")
 
-        payload = {
-            "model": "medbot",
-            "prompt": user_message,
-            "stream": True
-        }
+# -------------------------------
+# Image preprocessing
+# -------------------------------
+def preprocess_image_file(file_path):
+    img = image.load_img(file_path, target_size=(224, 224))
+    x = image.img_to_array(img)
+    x = np.expand_dims(x, axis=0)
+    x = preprocess_input(x)
+    return x
 
-        response = requests.post(OLLAMA_URL, json=payload, timeout=300)
-        response.raise_for_status()
-        data = response.json()
+# -------------------------------
+# Text preprocessing
+# -------------------------------
+def preprocess_text(text, max_len=100):
+    """
+    Convert text to numeric input for NLP model.
+    Adjust if you used a tokenizer.
+    """
+    return np.array([[ord(c) for c in text.lower()[:max_len]]])
 
-        return jsonify({"reply": data.get("response", "No reply from model")})
+# -------------------------------
+# Health check
+# -------------------------------
+@app.route("/health", methods=["GET"])
+def health():
+    return jsonify({"status": "Backend running"})
 
-    except Exception as e:
-        import traceback
-        print("Error in /chat:", e)
-        traceback.print_exc()  # Shows full error
-        return jsonify({"reply": f"Error: {str(e)}"}), 500
-
-
-
-
-def process_image(image_bytes):
-    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    image = image.resize((224, 224))  # Change size if your model uses a different input size
-    image_array = np.array(image) / 255.0  # Normalize to 0-1
-    image_array = np.expand_dims(image_array, axis=0)  # Add batch dimension
-    return image_array
-
-class_labels1 = ['Eczema', 'Skin Cancer', 'Vitiligo' ,'Acne', 'hyperpigmentation']
-
+# -------------------------------
+# Predict route
+# -------------------------------
 @app.route("/predict", methods=["POST"])
 def predict():
-    prediction = ""
-    img = request.files.get("image")
-    txt = request.form.get("description")
-    
-    if not img:
-        return jsonify({"error": "No image uploaded"}), 400
+    # Check image
+    if "image" not in request.files:
+        return jsonify({"error": "Image file missing"}), 400
+    img_file = request.files["image"]
+    if img_file.filename == "":
+        return jsonify({"error": "Empty filename"}), 400
 
-    if not txt or txt.strip() == "":
-        return jsonify({"error": "No description provided"}), 400
+    # Get text description
+    description = request.form.get("description") or ""
 
-    
-    # image
-    image_data = img.read()
-    processed_img = process_image(image_data)
-    image_preds = cnn.predict(processed_img)
-    image_class_index = np.argmax(image_preds)
-    image_confidence = round(np.max(image_preds) * 100, 2)
-    image_prediction = class_labels1[image_class_index] 
+    # Save uploaded image temporarily
+    if not os.path.exists("uploads"):
+        os.makedirs("uploads")
+    img_path = os.path.join("uploads", img_file.filename)
+    img_file.save(img_path)
 
-    # text prediction
-    text = txt_preprocessing(txt)
-    text_preds = nlp.predict(text)
-    text_confidence = round(np.max(text_preds) * 100, 2)
-    text_class_index = np.argmax(text_preds)
-    text_prediction = le.inverse_transform([text_class_index])[0]
+    try:
+        # Image prediction
+        img_input = preprocess_image_file(img_path)
+        img_pred = image_model.predict(img_input)
+        img_class_idx = int(np.argmax(img_pred, axis=1)[0])
+        img_conf = float(np.max(img_pred)) * 100
+        img_label = le.inverse_transform([img_class_idx])[0]
 
-    # decision
-    if image_confidence >= 95:
-        prediction = image_prediction
-        final_confidence = image_confidence
-    else:
-        prediction = text_prediction
-        final_confidence = text_confidence
+        # Text prediction
+        txt_input = preprocess_text(description)
+        txt_pred = nlp_model.predict(txt_input)
+        txt_class_idx = int(np.argmax(txt_pred, axis=1)[0])
+        txt_label = le.inverse_transform([txt_class_idx])[0]
+        txt_conf = float(np.max(txt_pred)) * 100
 
-    
-    
-    
-    recommendations = {
-        "Eczema": "Apply moisturizer, avoid scratching, and see a dermatologist.",
-        "Psoriasis": "Use medicated creams, stay hydrated, and consult a doctor.",
-        "Vitiligo": "Consult a dermatologist for treatment options.",
-        "Acne": "Keep skin clean, avoid oily foods, and use prescribed creams.",
-        "Skin Cancer": "Seek immediate medical evaluation from a specialist.",
-        "hyperpigmentation": "Use sunscreen, vitamin C serums, and consult dermatologist."
-    }
-    recommendation = recommendations.get(prediction, "Consult a dermatologist.")
+        # Decide final prediction based on image confidence
+        if img_conf >= 95:
+            final_label = img_label
+            confidence = img_conf
+        else:
+            final_label = txt_label
+            confidence = txt_conf
 
-    # Return JSON
-    return jsonify({
-        "disease": prediction,
-        "confidence": final_confidence,
-        "recommendation": recommendation
-    })
+        response = {
+            "disease": final_label,
+            "confidence": round(confidence, 2),
+            "recommendation": "Consult a dermatologist for precise treatment."
+        }
+    finally:
+        # Remove uploaded image
+        if os.path.exists(img_path):
+            os.remove(img_path)
 
+    return jsonify(response)
 
+# -------------------------------
+# Run server
+# -------------------------------
 if __name__ == "__main__":
     app.run(debug=True)

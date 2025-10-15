@@ -5,6 +5,7 @@ const Predict = () => {
   const [image, setImage] = useState(null);
   const [description, setDescription] = useState("");
   const [result, setResult] = useState(null);
+  const [loading, setLoading] = useState(false); // Add loading state
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -18,14 +19,20 @@ const Predict = () => {
     formData.append("image", image);
     formData.append("description", description);
 
+    setLoading(true);
+    setResult(null);
+
     try {
       const response = await axios.post("http://127.0.0.1:5000/predict", formData, {
         headers: { "Content-Type": "multipart/form-data" },
       });
+
       setResult(response.data);
     } catch (error) {
       console.error("Prediction error:", error);
-      alert("Something went wrong.");
+      alert("Something went wrong. Check if your backend is running.");
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -60,8 +67,9 @@ const Predict = () => {
         <button
           type="submit"
           className="bg-blue-600 text-white px-6 py-2 rounded hover:bg-blue-700 transition"
+          disabled={loading}
         >
-          Predict
+          {loading ? "Predicting..." : "Predict"}
         </button>
       </form>
 
